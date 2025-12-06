@@ -1,0 +1,474 @@
+# System Architecture: Basic & Pro Plans
+
+## 🏗️ High-Level Overview
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         LifeCompanion App                       │
+│                              (iOS)                              │
+└────────┬────────────────────────────────────────────┬───────────┘
+         │                                            │
+         │                                            │
+    Basic Plan                                   Pro Plan
+    Users (Credits)                              Users (BYOK)
+         │                                            │
+         ▼                                            ▼
+┌─────────────────────┐                     ┌──────────────────┐
+│  Cloudflare Worker  │                     │  Anthropic API   │
+│   (Your Backend)    │                     │  api.anthropic   │
+│                     │                     │      .com        │
+│  ┌───────────────┐  │                     └──────────────────┘
+│  │  D1 Database  │  │                              ▲
+│  │  (SQLite)     │  │                              │
+│  │               │  │                              │
+│  │  • users      │  │                     User's Own API Key
+│  │  • credits    │  │                     (Stored in Keychain)
+│  │  • api_calls  │  │
+│  └───────────────┘  │
+└─────────┬───────────┘
+          │
+          │ Master API Key (Secret)
+          ▼
+┌─────────────────────┐
+│   Anthropic API     │
+│  api.anthropic.com  │
+└─────────────────────┘
+```
+
+## 🔄 Request Flow Diagrams
+
+### Basic Plan Flow
+
+```
+┌──────────┐
+│ iOS App  │ User taps AI feature
+└────┬─────┘
+     │
+     │ 1. Check if authenticated
+     ▼
+┌────────────────┐
+│ APIKeyManager  │ Has JWT token?
+└────┬───────────┘
+     │ Yes
+     │ 2. Check credits
+     ▼
+┌──────────────────┐
+│ APICreditsManager│ Credits > 0?
+└────┬─────────────┘
+     │ Yes
+     │ 3. Make API call
+     ▼
+┌────────────────┐
+│ AnthropicBase  │ Route to Worker
+└────┬───────────┘
+     │ 4. Send request with JWT
+     ▼
+┌────────────────────┐
+│ Cloudflare Worker  │
+│                    │
+│ 5. Verify JWT      │
+│ 6. Check credits   │
+│ 7. Call Anthropic  │
+│ 8. Decrement credit│
+│ 9. Return response │
+└────┬───────────────┘
+     │ 10. AI response
+     ▼
+┌──────────┐
+│ iOS App  │ Display result
+└──────────┘
+```
+
+### Pro Plan Flow
+
+```
+┌──────────┐
+│ iOS App  │ User taps AI feature
+└────┬─────┘
+     │
+     │ 1. Check if configured
+     ▼
+┌────────────────┐
+│ APIKeyManager  │ Has API key?
+└────┬───────────┘
+     │ Yes (from Keychain)
+     │ 2. Make API call
+     ▼
+┌────────────────┐
+│ AnthropicBase  │ Route to Anthropic
+└────┬───────────┘
+     │ 3. Direct request with user's key
+     ▼
+┌──────────────────┐
+│  Anthropic API   │
+│                  │
+│ 4. Process       │
+│ 5. Return result │
+└────┬─────────────┘
+     │ 6. AI response
+     ▼
+┌──────────┐
+│ iOS App  │ Display result
+└──────────┘
+```
+
+## 🗄️ Database Schema
+
+### D1 Database Structure
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    D1 Database (SQLite)                  │
+├─────────────────────────────────────────────────────────┤
+│                                                          │
+│  ┌────────────────────────────────────────────┐         │
+│  │              users table                    │         │
+│  ├────────────────────────────────────────────┤         │
+│  │ • user_id (TEXT, PRIMARY KEY)              │         │
+│  │ • device_id (TEXT, UNIQUE)                 │         │
+│  │ • platform (TEXT)                          │         │
+│  │ • created_at (DATETIME)                    │         │
+│  │ • last_active (DATETIME)                   │         │
+│  └────────────────────────────────────────────┘         │
+│                       ▲                                  │
+│                       │ Foreign Key                      │
+│  ┌────────────────────┴───────────────────────┐         │
+│  │             credits table                   │         │
+│  ├────────────────────────────────────────────┤         │
+│  │ • user_id (TEXT, PRIMARY KEY, FK)          │         │
+│  │ • total_credits (INTEGER)                  │         │
+│  │ • remaining_credits (INTEGER)              │         │
+│  │ • last_updated (DATETIME)                  │         │
+│  └────────────────────────────────────────────┘         │
+│                       ▲                                  │
+│                       │ Foreign Key                      │
+│  ┌────────────────────┴───────────────────────┐         │
+│  │            api_calls table                  │         │
+│  ├────────────────────────────────────────────┤         │
+│  │ • call_id (INTEGER, PRIMARY KEY)           │         │
+│  │ • user_id (TEXT, FK)                       │         │
+│  │ • model (TEXT)                             │         │
+│  │ • tokens_used (INTEGER)                    │         │
+│  │ • success (BOOLEAN)                        │         │
+│  │ • error_message (TEXT)                     │         │
+│  │ • created_at (DATETIME)                    │         │
+│  └────────────────────────────────────────────┘         │
+│                                                          │
+└─────────────────────────────────────────────────────────┘
+```
+
+## 📱 iOS App Architecture
+
+### Manager Layer
+
+```
+┌──────────────────────────────────────────────────────┐
+│                   Manager Layer                      │
+├──────────────────────────────────────────────────────┤
+│                                                       │
+│  ┌──────────────────┐      ┌────────────────────┐   │
+│  │ APIKeyManager    │◄────►│ APICreditsManager  │   │
+│  │                  │      │                    │   │
+│  │ • currentPlan    │      │ • remainingCredits │   │
+│  │ • hasAPIKey      │      │ • totalCredits     │   │
+│  │ • isAuthenticated│      │ • fetchCredits()   │   │
+│  │ • switchPlan()   │      │ • canMakeAPICall() │   │
+│  └────────┬─────────┘      └──────────┬─────────┘   │
+│           │                           │              │
+│           └───────────┬───────────────┘              │
+│                       │                              │
+│                       ▼                              │
+│            ┌──────────────────────┐                  │
+│            │  AnthropicAPIManager │                  │
+│            │                      │                  │
+│            │  • sendMessage()     │                  │
+│            │  • Routes by plan:   │                  │
+│            │    - Basic → Worker  │                  │
+│            │    - Pro → Anthropic │                  │
+│            └──────────────────────┘                  │
+│                                                       │
+└───────────────────────────────────────────────────────┘
+```
+
+### View Layer
+
+```
+┌───────────────────────────────────────────────────────┐
+│                     View Layer                        │
+├───────────────────────────────────────────────────────┤
+│                                                        │
+│  ┌──────────────────────┐  ┌─────────────────────┐   │
+│  │ AICompanionSetupView │  │    PlansView        │   │
+│  │                      │  │                     │   │
+│  │ • Plan Selection     │  │ • Pro Plan Card     │   │
+│  │ • Basic Activation   │  │ • Credit Purchase   │   │
+│  │ • Pro Key Input      │  │ • Balance Display   │   │
+│  └──────────────────────┘  └─────────────────────┘   │
+│                                                        │
+│  ┌──────────────────────┐  ┌─────────────────────┐   │
+│  │    JournalView       │  │     ChatView        │   │
+│  │                      │  │                     │   │
+│  │ • Credits Banner     │  │ • Credits Header    │   │
+│  │ • API Key Warning    │  │ • Credit Checks     │   │
+│  │ • Credit Checks      │  │ • AI Features       │   │
+│  └──────────────────────┘  └─────────────────────┘   │
+│                                                        │
+└───────────────────────────────────────────────────────┘
+```
+
+## 🔐 Security Architecture
+
+### Data Protection Layers
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  Security Layers                    │
+├─────────────────────────────────────────────────────┤
+│                                                      │
+│  iOS App:                                            │
+│  ┌────────────────────────────────────────────┐     │
+│  │ Pro API Keys → iOS Keychain (Encrypted)    │     │
+│  │ JWT Tokens → UserDefaults (Temporary)      │     │
+│  │ Device ID → UserDefaults (Persistent)      │     │
+│  └────────────────────────────────────────────┘     │
+│                         │                            │
+│                         │ HTTPS Only                 │
+│                         ▼                            │
+│  Cloudflare Worker:                                  │
+│  ┌────────────────────────────────────────────┐     │
+│  │ Master API Key → Worker Secret (Encrypted) │     │
+│  │ JWT Secret → Worker Secret (Encrypted)     │     │
+│  │ JWT Verification → HMAC SHA-256           │     │
+│  │ CORS Protection → Configured Origins      │     │
+│  └────────────────────────────────────────────┘     │
+│                         │                            │
+│                         │ HTTPS Only                 │
+│                         ▼                            │
+│  Cloudflare D1:                                      │
+│  ┌────────────────────────────────────────────┐     │
+│  │ User Data → Encrypted at Rest              │     │
+│  │ Credits → Transactional Consistency        │     │
+│  │ API Logs → Retention Policies              │     │
+│  └────────────────────────────────────────────┘     │
+│                                                      │
+└─────────────────────────────────────────────────────┘
+```
+
+## 💰 Payment Flow
+
+### Credit Purchase Flow
+
+```
+┌──────────┐
+│   User   │ Taps "Buy 300 Credits"
+└────┬─────┘
+     │
+     │ 1. Initiate purchase
+     ▼
+┌────────────────┐
+│ PurchaseManager│ Start StoreKit flow
+└────┬───────────┘
+     │ 2. Request purchase
+     ▼
+┌────────────────┐
+│    StoreKit    │ Apple's payment processing
+│   (Apple Pay)  │
+└────┬───────────┘
+     │ 3. Payment successful
+     ▼
+┌────────────────┐
+│ PurchaseManager│ Verify transaction
+└────┬───────────┘
+     │ 4. Add credits via API
+     ▼
+┌────────────────────┐
+│ Cloudflare Worker  │
+│                    │
+│ 5. Verify request  │
+│ 6. Add 300 credits │
+│ 7. Update database │
+└────┬───────────────┘
+     │ 8. Return new balance
+     ▼
+┌──────────────────┐
+│ APICreditsManager│ Update local state
+└────┬─────────────┘
+     │ 9. Refresh UI
+     ▼
+┌──────────┐
+│   User   │ See new balance: 300 credits
+└──────────┘
+```
+
+## 🔄 State Management
+
+### App State Flow
+
+```
+┌─────────────────────────────────────────────────────┐
+│                   App Launch                        │
+└────────────────────┬────────────────────────────────┘
+                     │
+                     ▼
+    ┌────────────────────────────────┐
+    │  Load Saved Plan Type          │
+    │  (UserDefaults)                │
+    └────────┬───────────────────────┘
+             │
+    ┌────────┴────────┐
+    │                 │
+    ▼                 ▼
+┌──────────┐    ┌──────────┐
+│  Basic   │    │   Pro    │
+│  Plan    │    │   Plan   │
+└────┬─────┘    └────┬─────┘
+     │               │
+     ▼               ▼
+┌─────────────┐ ┌─────────────┐
+│ Check JWT   │ │ Load API    │
+│ Token       │ │ Key from    │
+│             │ │ Keychain    │
+└────┬────────┘ └────┬────────┘
+     │               │
+     │ Valid         │ Valid
+     ▼               ▼
+┌─────────────┐ ┌─────────────┐
+│ Fetch       │ │ Ready for   │
+│ Credits     │ │ API Calls   │
+│ Balance     │ │             │
+└────┬────────┘ └─────────────┘
+     │
+     ▼
+┌──────────────────┐
+│ App Ready        │
+│ • Show balance   │
+│ • Enable AI      │
+└──────────────────┘
+```
+
+## 📊 Analytics & Monitoring
+
+### Data Collection Points
+
+```
+┌─────────────────────────────────────────────────────┐
+│                Monitoring Points                    │
+├─────────────────────────────────────────────────────┤
+│                                                      │
+│  iOS App:                                            │
+│  • Plan switches                                     │
+│  • Feature usage                                     │
+│  • Purchase attempts                                 │
+│  • Error events                                      │
+│                                                      │
+│  Cloudflare Worker:                                  │
+│  • Request volume                                    │
+│  • Response times                                    │
+│  • Error rates                                       │
+│  • Geographic distribution                           │
+│                                                      │
+│  D1 Database:                                        │
+│  • Total users (Basic vs Pro)                        │
+│  • Credit purchases per user                         │
+│  • API call success rate                             │
+│  • Average credits used                              │
+│  • Popular models                                    │
+│                                                      │
+│  Business Metrics:                                   │
+│  • Revenue per user                                  │
+│  • Conversion rate (Basic → Pro)                     │
+│  • Credit refill rate                                │
+│  • Churn indicators                                  │
+│                                                      │
+└─────────────────────────────────────────────────────┘
+```
+
+## 🔧 Deployment Architecture
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  Development                        │
+│  • Local Worker (wrangler dev)                      │
+│  • Local D1 (SQLite)                                │
+│  • Xcode Simulator                                  │
+│  • StoreKit Configuration File                      │
+└────────────────────┬────────────────────────────────┘
+                     │
+                     │ wrangler deploy
+                     ▼
+┌─────────────────────────────────────────────────────┐
+│                   Production                        │
+│                                                      │
+│  Cloudflare Global Network:                          │
+│  ┌────────────────────────────────────────────┐     │
+│  │ Worker (deployed to 300+ locations)        │     │
+│  │ D1 Database (replicated)                   │     │
+│  │ Secrets (encrypted)                        │     │
+│  └────────────────────────────────────────────┘     │
+│                                                      │
+│  App Store:                                          │
+│  ┌────────────────────────────────────────────┐     │
+│  │ LifeCompanion App                          │     │
+│  │ • Pro Plan IAP                             │     │
+│  │ • 300 Credits IAP                          │     │
+│  └────────────────────────────────────────────┘     │
+│                                                      │
+└─────────────────────────────────────────────────────┘
+```
+
+## 🌍 Global Distribution
+
+```
+        User (New York)               User (London)
+              │                            │
+              ▼                            ▼
+    ┌──────────────────┐        ┌──────────────────┐
+    │ Cloudflare Edge  │        │ Cloudflare Edge  │
+    │   (New York)     │        │    (London)      │
+    └────────┬─────────┘        └────────┬─────────┘
+             │                           │
+             └───────────┬───────────────┘
+                         │
+                         ▼
+              ┌────────────────────┐
+              │  D1 Database       │
+              │  (Primary: US)     │
+              │  (Replicas: Global)│
+              └────────────────────┘
+                         │
+                         ▼
+              ┌────────────────────┐
+              │  Anthropic API     │
+              │  (Global endpoints)│
+              └────────────────────┘
+```
+
+## 📈 Scalability
+
+### Growth Handling
+
+```
+Current (Free Tier):
+┌─────────────────────────────────┐
+│ 100,000 requests/day            │
+│ 10ms CPU time per request       │
+│ Supports ~3,000 daily users     │
+└─────────────────────────────────┘
+
+At Scale (Paid Tier):
+┌─────────────────────────────────┐
+│ Millions of requests/day        │
+│ Auto-scaling Workers            │
+│ Read replicas worldwide         │
+│ Supports unlimited users        │
+└─────────────────────────────────┘
+```
+
+---
+
+**This architecture provides:**
+- ✅ Scalability for millions of users
+- ✅ Global low-latency access
+- ✅ Secure data handling
+- ✅ Cost-effective hosting
+- ✅ Easy monitoring and debugging
